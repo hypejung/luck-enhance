@@ -239,6 +239,8 @@
 
   #monbox, #raidMonBox, #punchMonBox, #libraryMonBox, #worldRaidMonBox { text-align: center; padding: 10px 0; position: relative; }
   #monemoji, #raidMonEmoji, #punchMonEmoji, #libraryMonEmoji, #worldRaidMonEmoji { font-size: 64px; line-height: 1.2; }
+  #sceneCanvas { display: block; width: 100%; height: auto; aspect-ratio: 2 / 1; image-rendering: pixelated; border-radius: 10px; border: 1px solid var(--border); background: #0b0b14; margin-bottom: 4px; }
+  #sceneToggleRow { text-align: right; margin-top: 6px; font-size: 12px; color: var(--sub); }
   #monname, #raidMonName, #punchMonName, #libraryMonName, #worldRaidMonName { font-size: 18px; margin: 4px 0; }
   .buffbar { position: absolute; left: 6px; top: 6px; display: flex; flex-direction: column; align-items: flex-start; gap: 2px; z-index: 6; pointer-events: none; text-align: left; }
   .buffchip { font-size: 11px; line-height: 1.3; padding: 1px 6px; border-radius: 8px; background: rgba(20, 20, 32, 0.78); border: 1px solid var(--border); color: var(--text); white-space: nowrap; }
@@ -671,6 +673,7 @@
         <div id="floorbtns"></div>
       </div>
       <div id="monbox">
+        <canvas id="sceneCanvas" width="320" height="160" aria-label="사냥터 장면"></canvas>
         <div id="monemoji">❓</div>
         <div id="monname"></div>
         <div id="hpbarWrap"><div id="hpbar"></div></div>
@@ -682,6 +685,7 @@
         <span id="floorreward"></span>
       </div>
       <div id="dropinfo"></div>
+      <div id="sceneToggleRow"><label style="cursor:pointer;"><input type="checkbox" id="sceneToggle"> 🎞️ 횡스크롤 화면</label></div>
       <div style="margin-top:10px; display:flex; gap:8px;">
         <button class="primary big" id="autoBtn">⏸ 사냥 중지</button>
       </div>
@@ -7962,6 +7966,7 @@ function newState() {
     bossFreeRetryReady: false, // 무한진군의 인장: 충전된 무료 보스 재도전 여부
     matAutoSell: {},   // 재료 자동판매 필터: 'f|g' 키가 true면 그 재료는 획득 즉시 자동 판매됨
     enhanceFxEnabled: true, // 강화 뜸들이기~리빌 연출 on/off (꺼두면 강화가 즉시 판정됨)
+    sideScene: true,        // 사냥 탭 횡스크롤 장면 on/off (꺼두면 예전 이모지 화면, 예전 세이브는 undefined = 켜짐)
     lastSeenPatchId: latestPatchChangeId(), // 신규 플레이어는 처음부터 전부 "읽은" 상태로 시작
     // 전투 프리셋: 무기·보조무기는 id로 참조, 장신구와 룬 구성(runeIds)은 스냅샷으로 저장한다.
     // 룬은 무기에서 자유롭게 뺐다 꼈다 할 수 있어서 id 참조만으론 "그때 그 구성"이 보장 안 됨.
@@ -8415,6 +8420,10 @@ function renderBuffBar(force) {
   bar.innerHTML = list.map(b => `<div class="buffchip">${b.icon} ${escHtml(b.name)} <b>${b.left.toFixed(1)}초</b></div>`).join('');
 }
 function floatText(msg) {
+  if (sceneLive()) { // 횡스크롤 장면에서는 치명타는 숫자 색으로, 빗나감은 장면 위 글자로 보여준다
+    if (msg === '💥 치명타!') return;
+    if (msg === 'MISS') { const m = sceneFront(); if (m) sceneNumber('MISS', m, 'miss'); return; }
+  }
   const hostId = fightHostId();
   const host = $(hostId);
   if (!host) return;
@@ -8423,6 +8432,847 @@ function floatText(msg) {
   el.textContent = msg;
   host.appendChild(el);
   setTimeout(() => el.remove(), 950);
+}
+
+// ---------- 🎞️ 횡스크롤 사냥 화면 ----------
+// 사냥 탭 몬스터 칸을 2D 횡스크롤 장면(캔버스)으로 그린다. 그리기 전용이라 전투 계산·세이브는 건드리지 않는다.
+// 전투 쪽은 sceneOnSpawn(새 몬스터)·sceneOnKill(처치)·sceneOnAttack(공격 1회 결과)만 알려주고,
+// 몬스터 모습(#monemoji 글자)·보스전 여부·자동 사냥 여부는 매 프레임 게임 상태를 읽어서 그린다.
+// S.sideScene === false면 예전 이모지 화면으로 보여준다(사냥 탭의 🎞️ 체크박스).
+const SCENE = { w: 320, h: 160, ground: 128, heroX: 78, rangedX: 214, fps: 30, maxNums: 8, maxCorpses: 6 };
+// 사냥터별 배경: sky 위→아래 색, cel 하늘 장식, far 먼 배경(패럴랙스 0.15), mid 가까운 배경(0.45), gnd 땅 [종류, 윗면, 속], fx 날씨
+const SCENE_THEMES = [
+  // 푸른세계(1~20층)
+  { sky: ['#6fb8ea', '#cdeefa'], cel: 'sun',  far: ['hills', '#8fcf86'],     mid: ['flowers', '#4f9a5c'],   gnd: ['grass', '#58b84a', '#6b4a2e'], fx: 'petals' },    // 초원
+  { sky: ['#15132a', '#2c2546'], cel: '',     far: ['cave', '#2b2645'],      mid: ['crystals', '#7a5ab8'],  gnd: ['stone', '#5a4d84', '#3d3550'], fx: 'dust' },      // 동굴
+  { sky: ['#7cc4e0', '#d8f0d0'], cel: 'sun',  far: ['trees', '#6faa78'],     mid: ['trees', '#3f7a4a'],     gnd: ['grass', '#4fa84a', '#5b4030'], fx: 'leaves' },    // 숲길
+  { sky: ['#1f3a2f', '#3f6a4f'], cel: '',     far: ['trees', '#1f4334'],     mid: ['pines', '#2a5a3a'],     gnd: ['grass', '#2f6a3a', '#3b2e22'], fx: 'fireflies' }, // 숲깊은곳
+  { sky: ['#8ab6d6', '#e8d9b0'], cel: 'sun',  far: ['hills', '#9a9a6a'],     mid: ['huts', '#8a5a3a'],      gnd: ['dirt', '#8a6a3a', '#5a4026'],  fx: '' },          // 고블린 마을
+  { sky: ['#8a8a9a', '#c8c0b0'], cel: '',     far: ['mountains', '#7a7a86'], mid: ['pillars', '#a8a090'],   gnd: ['stone', '#8a8478', '#5a544c'], fx: 'dust' },      // 폐허
+  { sky: ['#c86a3a', '#f0b070'], cel: 'sun',  far: ['mountains', '#7a4a3a'], mid: ['tents', '#8a5a3a'],     gnd: ['dirt', '#7a5a3a', '#4a3426'],  fx: 'embers' },    // 오크 진지
+  { sky: ['#1a1a22', '#3a3442'], cel: '',     far: ['trees', '#2a2a32'],     mid: ['webs', '#d8d8e8'],      gnd: ['dirt', '#3a343a', '#24202a'],  fx: 'dust' },      // 거미 둥지
+  { sky: ['#e0b070', '#f8e0a8'], cel: 'sun',  far: ['mountains', '#c89a60'], mid: ['pillars', '#d8c088'],   gnd: ['sand', '#e0c080', '#a8844a'],  fx: 'dust' },      // 고대 유적
+  { sky: ['#4a6a4a', '#9aaa7a'], cel: '',     far: ['trees', '#3a5a3a'],     mid: ['reeds', '#6a8a3a'],     gnd: ['water', '#5a7a4a', '#2a3a2a'], fx: 'fog' },       // 늪지대
+  { sky: ['#221a28', '#4a3346'], cel: 'moon', far: ['castle', '#2a2030'],    mid: ['graves', '#5a4a5a'],    gnd: ['stone', '#4a404a', '#2a242a'], fx: 'fog' },       // 저주받은 성
+  { sky: ['#3a3028', '#6a5a48'], cel: '',     far: ['castle', '#4a3e32'],    mid: ['pillars', '#7a6a52'],   gnd: ['stone', '#6a5a44', '#3a3026'], fx: 'dust' },      // 미궁
+  { sky: ['#1a1430', '#3a2a5a'], cel: 'moon', far: ['spires', '#2a2048'],    mid: ['lamps', '#9a7ad8'],     gnd: ['stone', '#3a3050', '#221c30'], fx: 'sparkle' },   // 어둠의 탑
+  { sky: ['#5ab0f0', '#e0f4ff'], cel: 'sun',  far: ['islands', '#7aa06a'],   mid: ['cloudpuffs', '#ffffff'], gnd: ['cloud', '#f4f8ff', '#c8d8f0'], fx: 'sparkle' }, // 하늘섬
+  { sky: ['#2a2a22', '#5a5a3a'], cel: '',     far: ['mountains', '#3a3a2a'], mid: ['deadtrees', '#4a4436'], gnd: ['dirt', '#4a4434', '#2a2620'],  fx: 'ash' },       // 죽음의 땅
+  { sky: ['#3a0a10', '#a02a1a'], cel: '',     far: ['spikes', '#2a0a0e'],    mid: ['rocks', '#5a1a1a'],     gnd: ['stone', '#5a2a20', '#2a1010'], fx: 'embers' },    // 마계 입구
+  { sky: ['#200408', '#701010'], cel: '',     far: ['spikes', '#3a0808'],    mid: ['crystals', '#ff5a2a'],  gnd: ['lava', '#ff6a1a', '#3a0c08'],  fx: 'embers' },    // 마계 심부
+  { sky: ['#05030c', '#1c0c30'], cel: '',     far: ['spikes', '#120a20'],    mid: ['crystals', '#8a3aff'],  gnd: ['stone', '#1c1430', '#0c0818'], fx: 'sparkle' },   // 심연
+  { sky: ['#5a2a1a', '#d07030'], cel: '',     far: ['mountains', '#4a2018'], mid: ['rocks', '#6a3a2a'],     gnd: ['stone', '#6a3a28', '#3a1e14'], fx: 'embers' },    // 용의 둥지
+  { sky: ['#f0d890', '#fff8e0'], cel: 'sun',  far: ['clouds', '#fff4d0'],    mid: ['pillars', '#f0e0b0'],   gnd: ['cloud', '#fffaf0', '#e8d8a8'], fx: 'sparkle' },   // 신들의 영역
+  // 황혼국(21~40층)
+  { sky: ['#5a5a70', '#c0a890'], cel: '',       far: ['hills', '#6a6a7a'],     mid: ['huts', '#5a4a44'],      gnd: ['dirt', '#6a5a48', '#3a3028'],  fx: 'fog' },     // 안개 낀 변경 마을
+  { sky: ['#c07a4a', '#f0c080'], cel: 'sun',    far: ['hills', '#8a6a4a'],     mid: ['fence', '#6a4a30'],     gnd: ['grass', '#b09040', '#5a4020'], fx: 'leaves' },  // 버려진 밭
+  { sky: ['#4a3a50', '#a07060'], cel: '',       far: ['city', '#3a2e3a'],      mid: ['lamps', '#ffb060'],     gnd: ['stone', '#5a4a48', '#2e2628'], fx: 'rain' },    // 유민들의 골목
+  { sky: ['#3a2a3a', '#a06050'], cel: 'moon',   far: ['hills', '#3a2a34'],     mid: ['graves', '#6a5a60'],    gnd: ['grass', '#4a4a3a', '#2a2420'], fx: 'fog' },     // 저문 묘지
+  { sky: ['#704a3a', '#e09060'], cel: 'sun',    far: ['mountains', '#5a3a30'], mid: ['fence', '#5a3a24'],     gnd: ['dirt', '#6a4a30', '#3a2618'],  fx: 'embers' },  // 국경 초소
+  { sky: ['#3a4a60', '#c09080'], cel: '',       far: ['hills', '#3a4450'],     mid: ['pier', '#5a4030'],      gnd: ['water', '#3a5a70', '#1e2e3e'], fx: 'fog' },     // 잠긴 나루터
+  { sky: ['#1e3a4a', '#5a8a9a'], cel: '',       far: ['city', '#1e3440'],      mid: ['huts', '#4a5a5a'],      gnd: ['water', '#2a6a7a', '#123038'], fx: 'bubbles' }, // 수몰된 시장
+  { sky: ['#102838', '#3a6a80'], cel: '',       far: ['spires', '#0e2230'],    mid: ['pillars', '#4a6a78'],   gnd: ['water', '#1e5a6a', '#0c2a32'], fx: 'bubbles' }, // 익사한 대성당
+  { sky: ['#0c1e2a', '#2a4a5a'], cel: '',       far: ['castle', '#0a1820'],    mid: ['bars', '#6a7a80'],      gnd: ['water', '#1a4a5a', '#0a2028'], fx: 'bubbles' }, // 물의 감옥
+  { sky: ['#04101e', '#0e3050'], cel: '',       far: ['spires', '#061828'],    mid: ['crystals', '#3a8aaa'],  gnd: ['sand', '#2a4a5a', '#0e2230'],  fx: 'bubbles' }, // 심해로 가라앉은 궁전
+  { sky: ['#4a3a30', '#a07050'], cel: '',       far: ['city', '#3a2e28'],      mid: ['pipes', '#7a5a3a'],     gnd: ['metal', '#5a4a3a', '#2e2620'], fx: 'steam' },   // 폐공방 지구
+  { sky: ['#3a3030', '#7a6050'], cel: '',       far: ['gears', '#3a302a'],     mid: ['pipes', '#9a7a4a'],     gnd: ['metal', '#6a5a44', '#302820'], fx: 'steam' },   // 증기 배관로
+  { sky: ['#2a2428', '#5a4a48'], cel: '',       far: ['gears', '#2e2628'],     mid: ['bars', '#8a7a5a'],      gnd: ['metal', '#5a4a40', '#2a2220'], fx: 'embers' },  // 태엽 감옥
+  { sky: ['#3a2a20', '#9a7040'], cel: '',       far: ['spires', '#3a2a1e'],    mid: ['gears', '#c09040'],     gnd: ['tile', '#8a6a3a', '#3a2a18'],  fx: 'sparkle' }, // 톱니의 대성전
+  { sky: ['#1a0a0a', '#5a1a10'], cel: '',       far: ['gears', '#2a1010'],     mid: ['crystals', '#ff6a2a'],  gnd: ['metal', '#4a2a20', '#1a0c08'], fx: 'embers' },  // 폭주 코어 지하
+  { sky: ['#2a1a3a', '#c07050'], cel: 'rift',   far: ['islands', '#3a2a40'],   mid: ['rocks', '#6a5a70'],     gnd: ['stone', '#5a4a5a', '#2a2230'], fx: 'sparkle' }, // 갈라진 하늘
+  { sky: ['#3a2a4a', '#d08a60'], cel: '',       far: ['islands', '#4a3a50'],   mid: ['pillars', '#8a7a80'],   gnd: ['stone', '#6a5a60', '#30282e'], fx: 'dust' },    // 떠도는 잔해 지대
+  { sky: ['#2a2040', '#b07a60'], cel: '',       far: ['spires', '#2a2234'],    mid: ['gears', '#b08a50'],     gnd: ['tile', '#6a5a50', '#2e2622'],  fx: 'dust' },    // 부서진 시계탑
+  { sky: ['#0a0a20', '#3a2a50'], cel: '',       far: ['mountains', '#14122a'], mid: ['crystals', '#c0c0ff'],  gnd: ['stone', '#2a2840', '#121020'], fx: 'sparkle' }, // 침묵하는 별무리
+  { sky: ['#2a0a2a', '#ff8a3a'], cel: 'bigsun', far: ['mountains', '#3a1428'], mid: ['deadtrees', '#2a1020'], gnd: ['dirt', '#4a2030', '#200c18'],  fx: 'embers' },  // 황혼의 끝
+  // 성야국(41~60층)
+  { sky: ['#1a2050', '#5a5aa0'], cel: 'moon',     far: ['hills', '#2a3070'],       mid: ['fence', '#c0b8e0'],     gnd: ['grass', '#3a5a8a', '#1e2a50'], fx: 'fireflies' }, // 양 세는 언덕
+  { sky: ['#2a2060', '#8a6ab0'], cel: 'moon',     far: ['hills', '#3a2a70'],       mid: ['flowers', '#f0d060'],   gnd: ['grass', '#4a5a9a', '#24285a'], fx: 'petals' },    // 하품꽃 들판
+  { sky: ['#3a3a80', '#a0a0e0'], cel: '',         far: ['clouds', '#d8d8ff'],      mid: ['cloudpuffs', '#ffffff'], gnd: ['cloud', '#e8e8ff', '#9a9ad0'], fx: 'sparkle' },  // 솜구름 고개
+  { sky: ['#141a40', '#3a4a80'], cel: 'crescent', far: ['trees', '#1a2050'],       mid: ['trees', '#2a3a6a'],     gnd: ['grass', '#2a3a6a', '#141a38'], fx: 'fireflies' }, // 자장가 오솔길
+  { sky: ['#2a1a50', '#7a5aa0'], cel: '',         far: ['mountains', '#2a1e50'],   mid: ['lamps', '#ffe0a0'],     gnd: ['grass', '#3a3a7a', '#1e1a44'], fx: 'fireflies' }, // 눈꺼풀 고개
+  { sky: ['#1a2a4a', '#5a8ab0'], cel: '',         far: ['hangflowers', '#ff9ac0'], mid: ['flowers', '#ff9ac0'],   gnd: ['grass', '#3a6a8a', '#1a3048'], fx: 'bubbles' },   // 거꾸로 피는 정원
+  { sky: ['#1a1630', '#4a3a6a'], cel: '',         far: ['pillars', '#2a2448'],     mid: ['stairs', '#8a7ab0'],    gnd: ['tile', '#5a4a80', '#241e3a'],  fx: 'dust' },      // 끝없는 계단 회랑
+  { sky: ['#20203a', '#6a6a9a'], cel: '',         far: ['pillars', '#2a2a48'],     mid: ['mirrors', '#c0d0ff'],   gnd: ['tile', '#8a8ab0', '#3a3a5a'],  fx: 'sparkle' },   // 거울 연회장
+  { sky: ['#3a2a30', '#8a6a5a'], cel: '',         far: ['city', '#4a3438'],        mid: ['yarn', '#e08080'],      gnd: ['wood', '#8a6a4a', '#4a3424'],  fx: 'dust' },      // 털실 다락방
+  { sky: ['#1a0a14', '#4a1030'], cel: '',         far: ['curtains', '#7a0a24'],    mid: ['lamps', '#ffd060'],     gnd: ['wood', '#5a3a2a', '#2a1a14'],  fx: 'sparkle' },   // 악몽의 무대
+  { sky: ['#101a3a', '#4a5a8a'], cel: 'moon',     far: ['hills', '#1a2448'],       mid: ['reeds', '#c0c8e0'],     gnd: ['water', '#3a4a80', '#141c3a'], fx: 'fireflies' }, // 은빛 갈대 호수
+  { sky: ['#141a3a', '#3a4a7a'], cel: 'bigmoon',  far: ['hills', '#1a2040'],       mid: ['trees', '#2a4a5a'],     gnd: ['grass', '#2a3a5a', '#121a30'], fx: 'petals' },    // 계수나무 그늘
+  { sky: ['#0a1a3a', '#2a5a8a'], cel: 'moon',     far: ['spires', '#0e2040'],      mid: ['pillars', '#6a8ab0'],   gnd: ['water', '#2a5a8a', '#0c2040'], fx: 'bubbles' },   // 밀물의 신전
+  { sky: ['#0e0e2a', '#3a3a6a'], cel: 'crescent', far: ['mountains', '#16163a'],   mid: ['rocks', '#4a4a7a'],     gnd: ['stone', '#3a3a60', '#16162e'], fx: 'dust' },      // 초승달 협곡
+  { sky: ['#1a0a1a', '#5a2a3a'], cel: 'eclipse',  far: ['spires', '#200a1a'],      mid: ['pillars', '#7a4a5a'],   gnd: ['tile', '#5a3a48', '#24121c'],  fx: 'embers' },    // 월식의 제단
+  { sky: ['#060a24', '#1e2a5a'], cel: 'milkyway', far: ['hills', '#0c1230'],       mid: ['rocks', '#3a4a8a'],     gnd: ['water', '#2a3a8a', '#0c1440'], fx: 'sparkle' },   // 은하수 여울
+  { sky: ['#1a0a3a', '#7a2a7a'], cel: 'nebula',   far: ['hills', '#2a1048'],       mid: ['crystals', '#ff7ae0'],  gnd: ['stone', '#4a2a6a', '#1e0e30'], fx: 'sparkle' },   // 성운 염색소
+  { sky: ['#0a0a28', '#2a2a60'], cel: 'comet',    far: ['mountains', '#121238'],   mid: ['rocks', '#5a5a9a'],     gnd: ['stone', '#3a3a70', '#14142e'], fx: 'dust' },      // 혜성의 꼬리길
+  { sky: ['#061428', '#1a3a50'], cel: 'aurora',   far: ['mountains', '#0c2030'],   mid: ['pines', '#1a3a4a'],     gnd: ['snow', '#c0d8f0', '#4a6a8a'],  fx: 'snow' },      // 오로라 장막
+  { sky: ['#05030a', '#1a0e28'], cel: '',         far: ['castle', '#0e0818'],      mid: ['pillars', '#3a2a50'],   gnd: ['tile', '#2a2040', '#0c0814'],  fx: 'sparkle' },   // 새벽이 금지된 왕좌
+];
+// 실내·지하·물속·마계 사냥터 — 하늘이 어두워도 별을 그리지 않는다
+const SCENE_NO_STARS = new Set([1, 15, 16, 17, 26, 27, 28, 29, 31, 32, 33, 34, 46, 47, 48, 49]);
+// 공중에 떠 있는 몬스터(그림자를 작게, 위아래로 둥실)
+const SCENE_FLYERS = new Set(['🦇', '🐉', '🐲', '👁️', '😇', '🦋', '☁️', '🦉', '🐠', '🦅', '🌌', '💨', '⭐', '🪼', '🐋', '🌑', '⏳', '🏛️', '🧙', '🌊']);
+// 주인공 도트(16×16, 오른쪽을 본다) — k 외곽선, h 머리, s 피부, w 눈, a 갑옷, d 갑옷 그늘, b 신발
+const SCENE_HERO_PAL = { k: '#1a1626', w: '#ffffff', s: '#f2c79b', h: '#4a6fd8', a: '#c3cbdb', b: '#6a4428', d: '#8a93a8' };
+const SCENE_HERO_SPR = [
+  ['................', '.....kkkkk......', '....khhhhhk.....', '....khhhhhhk....', '....kssskwk.....', '....ksssssk.....', '.....kssk.......', '....kaaaaak.....',
+   '...kaaaaaaak....', '...kaadaaaak....', '...ksadaaaksk...', '....kaaaaak.....', '....kaakaak.....', '....kbk.kbk.....', '...kbbk.kbbk....', '...kkkk.kkkk....'],
+  ['................', '.....kkkkk......', '....khhhhhk.....', '....khhhhhhk....', '....kssskwk.....', '....ksssssk.....', '.....kssk.......', '....kaaaaak.....',
+   '...kaaaaaaak....', '...kaadaaaak....', '...ksadaaaksk...', '....kaaaaak.....', '....kaakaak.....', '...kbk..kbk.....', '..kbbk...kbbk...', '..kkkk...kkkk...'],
+];
+const SCENE_RANGED = new Set(['활', '지팡이', '고유']);
+const scene = {
+  cv: null, cx: null, px: 1, visible: false, last: 0, acc: 0, t: 0, scroll: 0, lastResize: 0,
+  mons: [], nums: [], parts: [], weather: [], shots: [], slashes: [],
+  swing: 0, swingDur: 0.2, lastFx: 0, killSeq: 0, killTimes: [], floor: -1, fade: 0, shake: 0, crit: false, walking: false,
+  emojiCache: new Map(), heroCache: null,
+};
+const sceneColorCache = new Map();
+// 색을 밝게(amt > 0)·어둡게(amt < 0) — 같은 값은 캐시해서 프레임마다 다시 계산하지 않는다
+function sceneShade(hex, amt) {
+  const key = hex + amt;
+  let c = sceneColorCache.get(key);
+  if (c) return c;
+  const n = parseInt(hex.slice(1), 16), to = amt < 0 ? 0 : 255, p = Math.abs(amt);
+  const ch = v => Math.round(v + (to - v) * p);
+  c = `rgb(${ch(n >> 16)},${ch((n >> 8) & 255)},${ch(n & 255)})`;
+  sceneColorCache.set(key, c);
+  return c;
+}
+// 두 색 사이 t(0~1) 지점의 색 — 하늘 그라데이션 중간색을 맞출 때
+function sceneMix(a, b, t) {
+  const p = parseInt(a.slice(1), 16), q = parseInt(b.slice(1), 16);
+  const ch = sh => Math.round(((p >> sh) & 255) + ((((q >> sh) & 255) - ((p >> sh) & 255)) * t));
+  return `rgb(${ch(16)},${ch(8)},${ch(0)})`;
+}
+// 타일 번호·사냥터로 정해지는 0~1 난수(스크롤해서 다시 보여도 같은 모양)
+function sceneHash(i, s) {
+  let x = Math.imul(i | 0, 374761393) ^ Math.imul((s | 0) + 1013, 668265263);
+  x = Math.imul(x ^ (x >>> 13), 1274126177);
+  return ((x ^ (x >>> 16)) >>> 0) / 4294967296;
+}
+function sceneTheme() { return SCENE_THEMES[S.floor] || SCENE_THEMES[0]; }
+function sceneEnabled() { return !!scene.cv && !!S && S.sideScene !== false; }
+// 장면이 실제로 보이고 있고, 지금 전투가 사냥 탭 몬스터 칸에서 일어나는지 — 아니면 이벤트를 쌓지 않는다
+function sceneLive() { return scene.visible && fightHostId() === 'monbox'; }
+function sceneFront() { for (let i = scene.mons.length - 1; i >= 0; i--) if (!scene.mons[i].dying) return scene.mons[i]; return null; }
+function sceneWeaponType() {
+  const w = getEquipped();
+  if (!w) return '맨손';
+  return isFist(w) ? '맨손' : isGenesisWeapon(w) ? '고유' : w.type;
+}
+// 몬스터가 멈춰 서는 자리: 근접 무기는 주인공 바로 앞, 활·지팡이·태초 유물은 멀리서
+function sceneTargetX(m) {
+  const t = sceneWeaponType();
+  const base = SCENE_RANGED.has(t) ? SCENE.rangedX : SCENE.heroX + (t === '창' ? 58 : 46);
+  return base + (m.boss ? 18 : m.unique ? 6 : 0);
+}
+
+function sceneInit() {
+  const cv = $('sceneCanvas');
+  if (!cv) return;
+  scene.cv = cv;
+  scene.cx = cv.getContext('2d');
+  const tg = $('sceneToggle');
+  if (tg) {
+    tg.checked = S.sideScene !== false;
+    tg.onchange = () => { S.sideScene = tg.checked; sceneApplyMode(); save(); };
+  }
+  sceneApplyMode();
+  window.addEventListener('resize', sceneResize);
+  requestAnimationFrame(sceneFrame);
+}
+function sceneApplyMode() {
+  const on = sceneEnabled();
+  scene.cv.style.display = on ? '' : 'none';
+  $('monemoji').style.display = on ? 'none' : '';
+  scene.visible = false; // 다음 프레임에서 다시 보이기 시작한 걸로 처리(크기 맞춤·몬스터 다시 세움)
+}
+// 캔버스 실제 픽셀 = 논리 해상도(320×160) × 정수 배율 — 도트가 고르게 보이도록 배율은 정수로
+function sceneResize() {
+  if (!scene.cv) return;
+  const cssW = scene.cv.clientWidth || SCENE.w;
+  const px = Math.max(1, Math.min(4, Math.round(cssW * (window.devicePixelRatio || 1) / SCENE.w)));
+  if (px === scene.px && scene.cv.width === SCENE.w * px) return;
+  scene.px = px;
+  scene.cv.width = SCENE.w * px;
+  scene.cv.height = SCENE.h * px;
+}
+
+// ----- 전투 쪽에서 부르는 훅 -----
+function sceneOnSpawn(instant) {
+  if (!scene.cv || (!instant && !sceneLive())) return;
+  for (const m of scene.mons) if (!m.dying) { m.dying = 0.001; m.leave = true; } // 처치 없이 바뀐 대상(사냥터 이동 등)은 조용히 사라진다
+  const kt = scene.killTimes;
+  const fast = kt.length >= 3 && scene.t - kt[kt.length - 3] < 1.2; // 빠르게 잡는 중이면 가까이서 나타나 바로 맞는다
+  const m = { emoji: $('monemoji').textContent, x: 0, hit: 0, dying: 0, bob: Math.random() * 6, unique: mon.unique, boss: bossFight.active && fightHostId() === 'monbox' };
+  m.x = instant ? sceneTargetX(m) : fast ? sceneTargetX(m) + 50 : SCENE.w + 26;
+  scene.mons.push(m);
+  const corpses = scene.mons.filter(x => x.dying);
+  if (corpses.length > SCENE.maxCorpses) scene.mons = scene.mons.filter(x => !x.dying || corpses.indexOf(x) >= corpses.length - SCENE.maxCorpses);
+}
+function sceneOnKill() {
+  scene.killSeq++;
+  if (!sceneLive()) return;
+  scene.killTimes.push(scene.t);
+  if (scene.killTimes.length > 8) scene.killTimes.shift();
+  const m = sceneFront();
+  if (!m) return;
+  m.dying = 0.001;
+  const sz = sceneMonSize(m), y = sceneMonY(m) - sz / 2;
+  const n = scene.parts.length > 160 ? 0 : m.boss ? 26 : 10; // 아주 빠르게 잡을 때 파편이 끝없이 쌓이지 않게
+  for (let i = 0; i < n; i++) {
+    const a = Math.random() * Math.PI * 2, sp = 40 + Math.random() * (m.boss ? 120 : 70);
+    scene.parts.push({ x: m.x, y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp - 40, life: 0.5 + Math.random() * 0.3, max: 0.8, c: i % 3 === 0 ? '#ffd54a' : i % 3 === 1 ? '#ffffff' : '#ff9e2c', s: m.boss ? 3 : 2, g: 160 });
+  }
+  if (m.boss) scene.shake = 0.35;
+}
+// hp0: 공격 직전 체력, seq0: 그때의 처치 횟수 — 공격 안에서 처치까지 났으면 남은 체력 전부를 피해로 본다
+function sceneOnAttack(hp0, seq0) {
+  if (!sceneLive()) return;
+  const killed = scene.killSeq !== seq0;
+  const dealt = killed ? hp0 : BN.sub(hp0, mon.hp);
+  const crit = scene.crit;
+  scene.crit = false;
+  scene.swing = scene.swingDur;
+  const m = sceneFront() || scene.mons[scene.mons.length - 1];
+  if (!m) return;
+  if (scene.t - scene.lastFx > 0.06) { // 공속이 아주 빠르면 연출만 솎아낸다(숫자는 아래에서 따로 제한)
+    scene.lastFx = scene.t;
+    sceneAttackFx(m, crit);
+  }
+  if (BN.lte(dealt, 0)) return;
+  m.hit = 0.08;
+  sceneNumber(fmt(dealt) + (crit ? '!' : ''), m, crit ? 'crit' : '');
+}
+function sceneNumber(text, m, kind) {
+  const sz = sceneMonSize(m);
+  scene.nums.push({ text, x: m.x + (Math.random() - 0.5) * 18, y: sceneMonY(m) - sz - 2, life: 0.8, kind });
+  if (scene.nums.length > SCENE.maxNums) scene.nums.shift();
+}
+function sceneAttackFx(m, crit) {
+  const t = sceneWeaponType(), sz = sceneMonSize(m), my = sceneMonY(m) - sz / 2;
+  const hand = sceneHandPos();
+  if (t === '활' || t === '지팡이' || t === '고유') {
+    scene.shots.push({ kind: t, x0: hand.x + 6, y0: hand.y - 2, x1: m.x - sz * 0.3, y1: my, t: 0, dur: t === '활' ? 0.12 : 0.18, crit });
+  } else {
+    scene.slashes.push({ x: m.x - sz * 0.2, y: my, a: -0.6 + Math.random() * 1.2, life: 0.14, crit, r: sz * 0.55 });
+  }
+}
+
+// ----- 매 프레임 -----
+function sceneFrame(ts) {
+  requestAnimationFrame(sceneFrame);
+  const vis = sceneEnabled() && scene.cv.offsetParent !== null && !document.hidden;
+  if (vis && !scene.visible) {
+    scene.visible = true;
+    sceneResize();
+    scene.mons = []; scene.nums = []; scene.shots = []; scene.slashes = [];
+    if (fightHostId() === 'monbox') sceneOnSpawn(true);
+    scene.floor = S.floor;
+    scene.last = ts;
+  }
+  scene.visible = vis;
+  if (!vis) { scene.last = ts; return; }
+  scene.acc += Math.max(0, ts - scene.last) / 1000;
+  scene.last = ts;
+  if (scene.acc < 1 / SCENE.fps - 0.004) return; // 30fps면 충분 — 배터리 아끼기
+  const dt = Math.min(0.1, scene.acc);
+  scene.acc = 0;
+  try { sceneUpdate(dt); sceneDraw(); } catch (e) { console.error(e); }
+}
+function sceneUpdate(dt) {
+  scene.t += dt;
+  if (scene.t - scene.lastResize > 1) { scene.lastResize = scene.t; sceneResize(); }
+  const hunting = S.auto || bossFight.active;
+  const bossNow = bossFight.active && fightHostId() === 'monbox';
+  let front = sceneFront();
+  if (bossNow && (!front || !front.boss)) {
+    // 보스 등장: 지금 몬스터는 물러나고 보스가 천천히 걸어 들어온다
+    if (front) { front.dying = 0.001; front.leave = true; }
+    scene.mons.push({ emoji: $('monemoji').textContent, x: SCENE.w + 40, hit: 0, dying: 0, bob: 0, unique: false, boss: true });
+    scene.shake = 0.3;
+  } else if (!bossNow && front && front.boss) {
+    sceneOnSpawn(false);
+  }
+  front = sceneFront();
+  if (front) { const e = $('monemoji').textContent; if (e && e !== front.emoji) front.emoji = e; if (!front.boss) front.unique = mon.unique; }
+  if (S.floor !== scene.floor) { scene.fade = 0.45; scene.floor = S.floor; scene.weather = []; }
+  scene.fade = Math.max(0, scene.fade - dt);
+  scene.shake = Math.max(0, scene.shake - dt);
+  let walking = false;
+  for (const m of scene.mons) {
+    if (m.dying) { m.dying += dt; continue; }
+    const tx = sceneTargetX(m);
+    if (m.x > tx + 0.5) { m.x = Math.max(tx, m.x - (m.boss ? 150 : 480) * dt); walking = true; }
+    else if (m.x < tx - 0.5) m.x = Math.min(tx, m.x + 200 * dt); // 무기를 바꿔 멈출 자리가 멀어졌을 때
+    m.hit = Math.max(0, m.hit - dt);
+  }
+  scene.mons = scene.mons.filter(m => !m.dying || m.dying < (m.leave ? 0.25 : 0.45));
+  scene.walking = hunting && (walking || !front);
+  const ds = scene.walking ? 110 * dt : 0;
+  scene.scroll += ds;
+  scene.swing = Math.max(0, scene.swing - dt);
+  for (const p of scene.parts) { p.life -= dt; p.vy += (p.g || 0) * dt; p.x += p.vx * dt - ds; p.y += p.vy * dt; }
+  scene.parts = scene.parts.filter(p => p.life > 0);
+  for (const n of scene.nums) { n.life -= dt; n.y -= 26 * dt; }
+  scene.nums = scene.nums.filter(n => n.life > 0);
+  for (const s of scene.shots) {
+    s.t += dt;
+    if (s.t >= s.dur && !s.done) {
+      s.done = true;
+      for (let i = 0; i < 5; i++) scene.parts.push({ x: s.x1, y: s.y1, vx: (Math.random() - 0.3) * 80, vy: (Math.random() - 0.5) * 80, life: 0.25, max: 0.25, c: s.crit ? '#ffb02e' : '#ffffff', s: 2 });
+    }
+  }
+  scene.shots = scene.shots.filter(s => s.t < s.dur);
+  for (const s of scene.slashes) s.life -= dt;
+  scene.slashes = scene.slashes.filter(s => s.life > 0);
+  sceneUpdateWeather(dt, ds);
+}
+
+// ----- 날씨·떠다니는 것들 -----
+function sceneUpdateWeather(dt, ds) {
+  const fx = sceneTheme().fx, W = SCENE.w, G = SCENE.ground;
+  const rate = { petals: 4, leaves: 3, dust: 5, fireflies: 3, embers: 8, sparkle: 5, ash: 6, rain: 50, bubbles: 5, steam: 3, snow: 14 }[fx] || 0;
+  const cap = fx === 'rain' ? 60 : 40;
+  if (rate && scene.weather.length < cap && Math.random() < rate * dt) {
+    const r = Math.random;
+    let p = null;
+    if (fx === 'petals' || fx === 'leaves' || fx === 'ash' || fx === 'snow') p = { x: r() * (W + 60), y: -4, vx: -12 - r() * 10, vy: 14 + r() * 12, life: 12 };
+    else if (fx === 'rain') p = { x: r() * (W + 80), y: -6, vx: -40, vy: 260, life: 1 };
+    else if (fx === 'embers' || fx === 'bubbles') p = { x: r() * W, y: G + 4, vx: (r() - 0.5) * 8, vy: -18 - r() * 20, life: 6 };
+    else if (fx === 'steam') p = { x: r() * W, y: G, vx: -4, vy: -14, life: 3, grow: true };
+    else p = { x: r() * W, y: 20 + r() * (G - 30), vx: (r() - 0.5) * 6, vy: (r() - 0.5) * 6, life: 3 + r() * 3 }; // dust·fireflies·sparkle
+    p.max = p.life; p.seed = r() * 10; p.depth = 0.3 + r() * 0.7;
+    scene.weather.push(p);
+  }
+  for (const p of scene.weather) {
+    p.life -= dt;
+    p.x += (p.vx + Math.sin(scene.t * 2 + p.seed) * (fx === 'petals' || fx === 'leaves' || fx === 'snow' ? 10 : 2)) * dt - ds * p.depth;
+    p.y += p.vy * dt;
+  }
+  scene.weather = scene.weather.filter(p => p.life > 0 && p.y < SCENE.h + 6 && p.y > -10 && p.x > -20);
+}
+
+// ----- 그리기 -----
+function sceneDraw() {
+  const cx = scene.cx, th = sceneTheme();
+  cx.setTransform(scene.px, 0, 0, scene.px, 0, 0);
+  cx.imageSmoothingEnabled = false;
+  cx.save();
+  if (scene.shake > 0) cx.translate(Math.round((Math.random() - 0.5) * 4), Math.round((Math.random() - 0.5) * 3));
+  sceneDrawSky(cx, th);
+  sceneDrawLayer(cx, th.far, 0.15, 64, sceneFar);
+  if (th.fx === 'fog') sceneDrawFog(cx, th, 0);
+  sceneDrawLayer(cx, th.mid, 0.45, 56, sceneMid);
+  sceneDrawGround(cx, th);
+  sceneDrawMonsters(cx);
+  sceneDrawHero(cx);
+  sceneDrawShots(cx);
+  sceneDrawParts(cx);
+  sceneDrawWeather(cx, th);
+  if (th.fx === 'fog') sceneDrawFog(cx, th, 1);
+  sceneDrawNums(cx);
+  cx.restore();
+  const front = sceneFront();
+  if (front && front.boss) { // 보스전: 가장자리를 붉게 어둡게
+    const g = cx.createRadialGradient(SCENE.w / 2, SCENE.h / 2, SCENE.h * 0.35, SCENE.w / 2, SCENE.h / 2, SCENE.w * 0.65);
+    g.addColorStop(0, 'rgba(0,0,0,0)');
+    g.addColorStop(1, `rgba(60,0,20,${0.45 + Math.sin(scene.t * 3) * 0.08})`);
+    cx.fillStyle = g; cx.fillRect(0, 0, SCENE.w, SCENE.h);
+  }
+  if (scene.fade > 0) { cx.fillStyle = `rgba(0,0,0,${Math.min(1, scene.fade / 0.45)})`; cx.fillRect(0, 0, SCENE.w, SCENE.h); }
+}
+function sceneDrawSky(cx, th) {
+  const W = SCENE.w, G = SCENE.ground, t = scene.t;
+  const g = cx.createLinearGradient(0, 0, 0, G);
+  g.addColorStop(0, th.sky[0]); g.addColorStop(1, th.sky[1]);
+  cx.fillStyle = g; cx.fillRect(0, 0, W, SCENE.h);
+  // 어두운 하늘이면 별
+  const n = parseInt(th.sky[0].slice(1), 16);
+  const lum = ((n >> 16) * 0.3 + ((n >> 8) & 255) * 0.59 + (n & 255) * 0.11) / 255;
+  if (lum < 0.22 && !SCENE_NO_STARS.has(S.floor)) {
+    const off = scene.scroll * 0.02;
+    for (let k = 0; k < 46; k++) {
+      const x = ((sceneHash(k, 7) * W - off) % W + W) % W, y = sceneHash(k, 9) * G * 0.72;
+      cx.globalAlpha = 0.35 + 0.65 * Math.abs(Math.sin(t * (0.8 + sceneHash(k, 3)) + k));
+      cx.fillStyle = k % 9 === 0 ? '#ffe8a0' : '#ffffff';
+      cx.fillRect(Math.round(x), Math.round(y), k % 7 === 0 ? 2 : 1, k % 7 === 0 ? 2 : 1);
+    }
+    cx.globalAlpha = 1;
+  }
+  const cel = th.cel;
+  const disc = (x, y, r, c) => { cx.fillStyle = c; cx.beginPath(); cx.arc(x, y, r, 0, Math.PI * 2); cx.fill(); };
+  if (cel === 'sun') {
+    cx.globalAlpha = 0.25; disc(256, 30, 20, '#fff6c0'); cx.globalAlpha = 1; disc(256, 30, 12, '#fff2a8');
+  } else if (cel === 'bigsun') {
+    cx.globalAlpha = 0.3; disc(160, 104, 52, '#ffb060'); cx.globalAlpha = 1; disc(160, 104, 34, '#ff9a3a');
+    cx.fillStyle = th.sky[1]; for (let k = 0; k < 4; k++) cx.fillRect(110, 92 + k * 6, 100, 1 + k);
+  } else if (cel === 'moon' || cel === 'bigmoon') {
+    const r = cel === 'bigmoon' ? 24 : 10, x = cel === 'bigmoon' ? 236 : 254, y = cel === 'bigmoon' ? 44 : 28;
+    cx.globalAlpha = 0.18; disc(x, y, r * 1.9, '#fff4c8'); cx.globalAlpha = 1; disc(x, y, r, '#f6f0d6');
+    cx.fillStyle = '#d8d0b4'; cx.fillRect(x - r * 0.4, y - r * 0.2, r * 0.3, r * 0.3); cx.fillRect(x + r * 0.2, y + r * 0.3, r * 0.2, r * 0.2);
+    if (cel === 'bigmoon') { cx.fillStyle = '#c8c0a0'; cx.fillRect(x - 6, y + 2, 4, 6); cx.fillRect(x - 2, y + 4, 6, 3); } // 방아 찧는 토끼 그림자
+  } else if (cel === 'crescent') {
+    cx.globalAlpha = 0.18; disc(252, 30, 18, '#fff4c8'); cx.globalAlpha = 1;
+    disc(252, 30, 11, '#fff0c0'); disc(257, 26, 10, sceneMix(th.sky[0], th.sky[1], 26 / SCENE.ground));
+  } else if (cel === 'eclipse') {
+    cx.globalAlpha = 0.3 + Math.sin(t * 1.5) * 0.08; disc(160, 40, 26, '#ff8a6a'); cx.globalAlpha = 0.6; disc(160, 40, 18, '#ffd0a0');
+    cx.globalAlpha = 1; disc(160, 40, 15, '#120810');
+  } else if (cel === 'rift') {
+    cx.strokeStyle = '#bff8ff'; cx.lineWidth = 1.5; cx.globalAlpha = 0.6 + Math.sin(t * 4) * 0.3;
+    cx.beginPath(); cx.moveTo(40, 6); cx.lineTo(70, 24); cx.lineTo(62, 34); cx.lineTo(110, 50); cx.lineTo(104, 58); cx.lineTo(150, 64); cx.stroke();
+    cx.beginPath(); cx.moveTo(220, 4); cx.lineTo(236, 22); cx.lineTo(228, 30); cx.lineTo(262, 44); cx.stroke();
+    cx.globalAlpha = 1;
+  } else if (cel === 'milkyway') {
+    for (let k = 0; k < 140; k++) {
+      const u = sceneHash(k, 21), v = sceneHash(k, 22) - 0.5;
+      cx.globalAlpha = 0.25 + sceneHash(k, 23) * 0.5;
+      cx.fillStyle = k % 5 ? '#c8d8ff' : '#ffd8f0';
+      cx.fillRect(Math.round(u * W), Math.round(90 - u * 80 + v * 26), 1, 1);
+    }
+    cx.globalAlpha = 1;
+  } else if (cel === 'nebula') {
+    for (const [x, y, r, c] of [[80, 40, 50, '#ff6ad8'], [210, 30, 60, '#6a8aff'], [150, 70, 40, '#b06aff']]) {
+      const g2 = cx.createRadialGradient(x, y, 0, x, y, r);
+      g2.addColorStop(0, c + '66'); g2.addColorStop(1, c + '00');
+      cx.fillStyle = g2; cx.fillRect(x - r, y - r, r * 2, r * 2);
+    }
+  } else if (cel === 'comet') {
+    const p = (t * 0.12) % 1.4, x = W + 30 - p * (W + 120), y = 14 + p * 40;
+    const g2 = cx.createLinearGradient(x, y, x + 60, y - 22);
+    g2.addColorStop(0, 'rgba(220,240,255,0.9)'); g2.addColorStop(1, 'rgba(220,240,255,0)');
+    cx.strokeStyle = g2; cx.lineWidth = 3; cx.beginPath(); cx.moveTo(x, y); cx.lineTo(x + 60, y - 22); cx.stroke();
+    disc(x, y, 2.5, '#ffffff');
+  } else if (cel === 'aurora') {
+    for (let band = 0; band < 3; band++) {
+      cx.fillStyle = band === 1 ? 'rgba(120,255,200,0.16)' : 'rgba(80,220,255,0.12)';
+      for (let x = 0; x < W; x += 4) {
+        const y = 22 + band * 12 + Math.sin(x * 0.03 + t * 0.6 + band) * 8;
+        cx.fillRect(x, y, 4, 18 + Math.sin(x * 0.05 + band) * 6);
+      }
+    }
+  }
+}
+// 패럴랙스 한 줄: 타일 너비 tw마다 drawFn(cx, 화면 x, 타일 번호, 색, 사냥터) 호출
+function sceneDrawLayer(cx, layer, factor, tw, drawFn) {
+  if (!layer || !layer[0]) return;
+  const off = scene.scroll * factor, first = Math.floor(off / tw) - 1;
+  for (let i = first; i <= first + Math.ceil(SCENE.w / tw) + 2; i++) drawFn(cx, layer[0], Math.round(i * tw - off), i, layer[1], S.floor);
+}
+function sceneFar(cx, type, x, i, c, f) {
+  const r = sceneHash(i, f * 31 + 1), r2 = sceneHash(i, f * 31 + 2), B = SCENE.ground - 2;
+  cx.fillStyle = c;
+  const tri = (x1, y1, x2, y2, x3, y3) => { cx.beginPath(); cx.moveTo(x1, y1); cx.lineTo(x2, y2); cx.lineTo(x3, y3); cx.closePath(); cx.fill(); };
+  const disc = (x0, y0, rr) => { cx.beginPath(); cx.arc(x0, y0, rr, 0, Math.PI * 2); cx.fill(); };
+  if (type === 'hills') { cx.beginPath(); cx.ellipse(x + 32, B, 46, 18 + r * 18, 0, Math.PI, 0); cx.fill(); }
+  else if (type === 'mountains') { tri(x - 18, B, x + 32, B - 40 - r * 32, x + 82, B); cx.fillStyle = sceneShade(c, 0.12); tri(x + 32, B - 40 - r * 32, x + 40, B - 30 - r * 32, x + 82, B); }
+  else if (type === 'castle') {
+    const h = 22 + r * 14; cx.fillRect(x, B - h, 64, h);
+    for (let k = 0; k < 64; k += 8) cx.fillRect(x + k, B - h - 4, 4, 4);
+    if (r2 > 0.45) { const th2 = h + 20 + r2 * 20; cx.fillRect(x + 22, B - th2, 16, th2); tri(x + 20, B - th2, x + 30, B - th2 - 14, x + 40, B - th2); }
+    if (r > 0.5) { cx.fillStyle = 'rgba(255,210,120,0.7)'; cx.fillRect(x + 10, B - h + 8, 2, 3); }
+  }
+  else if (type === 'spires') { const h = 46 + r * 40; cx.fillRect(x + 26, B - h + 16, 12, h - 16); tri(x + 24, B - h + 16, x + 32, B - h - 10, x + 40, B - h + 16); if (r2 > 0.5) { cx.fillRect(x + 4, B - 30, 14, 30); tri(x + 2, B - 30, x + 11, B - 46, x + 20, B - 30); } }
+  else if (type === 'city') {
+    for (let k = 0; k < 2; k++) {
+      const rr = sceneHash(i * 2 + k, f + 5), w2 = 22 + rr * 8, h = 18 + rr * 26, hx = x + k * 32;
+      cx.fillStyle = c; cx.fillRect(hx, B - h, w2, h);
+      if (rr > 0.5) tri(hx - 2, B - h, hx + w2 / 2, B - h - 10, hx + w2 + 2, B - h); else cx.fillRect(hx + w2 - 6, B - h - 8, 3, 8);
+      if (rr > 0.3) { cx.fillStyle = 'rgba(255,200,110,0.55)'; cx.fillRect(hx + 5, B - h + 6, 3, 3); }
+    }
+  }
+  else if (type === 'trees') { const h = 20 + r * 16; disc(x + 16, B - h, 16 + r2 * 6); disc(x + 40, B - h * 0.7, 14 + r * 6); cx.fillRect(x, B - h * 0.7, 64, h * 0.7); }
+  else if (type === 'cave') {
+    tri(x + 4, 0, x + 12, 12 + r * 22, x + 20, 0); tri(x + 30, 0, x + 38, 6 + r2 * 16, x + 46, 0);
+    cx.fillRect(x, 0, 64, 4); cx.beginPath(); cx.ellipse(x + 32, B, 40, 10 + r * 14, 0, Math.PI, 0); cx.fill();
+  }
+  else if (type === 'clouds') { if (r > 0.35) { const y = 26 + r2 * 46; cx.globalAlpha = 0.75; disc(x + 20, y, 9); disc(x + 32, y - 5, 12); disc(x + 46, y, 9); cx.fillRect(x + 20, y, 26, 9); cx.globalAlpha = 1; } }
+  else if (type === 'islands') {
+    if (r > 0.3) {
+      const y = 46 + r2 * 34 + Math.sin(scene.t * 0.8 + i) * 2;
+      tri(x + 10, y, x + 32, y + 20 + r * 10, x + 54, y); cx.fillRect(x + 10, y - 3, 44, 4);
+      cx.fillStyle = sceneShade(c, 0.25); cx.fillRect(x + 10, y - 4, 44, 2);
+    }
+  }
+  else if (type === 'spikes') { for (let k = 0; k < 4; k++) { const h = 14 + sceneHash(i * 4 + k, f) * 40; tri(x + k * 16, B, x + k * 16 + 8, B - h, x + k * 16 + 16, B); } }
+  else if (type === 'gears') {
+    const cx0 = x + 32, cy0 = B - 26 - r * 12, R = 16 + r2 * 10, a0 = scene.t * 0.3 * (i % 2 ? 1 : -1);
+    for (let k = 0; k < 10; k++) { const a = a0 + k * Math.PI / 5; cx.save(); cx.translate(cx0 + Math.cos(a) * R, cy0 + Math.sin(a) * R); cx.rotate(a); cx.fillRect(-3, -3, 6, 6); cx.restore(); }
+    disc(cx0, cy0, R); cx.fillStyle = sceneShade(c, -0.35); disc(cx0, cy0, R * 0.35);
+  }
+  else if (type === 'curtains') {
+    cx.fillRect(x, 0, 64, 14);
+    for (let k = 0; k < 64; k += 8) { cx.fillStyle = k % 16 ? sceneShade(c, -0.2) : c; cx.beginPath(); cx.arc(x + k + 4, 14, 4, 0, Math.PI); cx.fill(); cx.fillRect(x + k, 0, 8, 14); }
+    cx.fillStyle = sceneShade(c, -0.45); cx.fillRect(x, B - 18, 64, 18); // 무대 아래
+  }
+  else if (type === 'hangflowers') {
+    for (let k = 0; k < 3; k++) {
+      const hx = x + 10 + k * 20, len = 14 + sceneHash(i * 3 + k, f) * 34;
+      cx.fillStyle = '#4a8a6a'; cx.fillRect(hx, 0, 1, len);
+      cx.fillStyle = k % 2 ? c : '#ffe07a'; disc(hx + 0.5, len + 2, 3 + Math.sin(scene.t * 2 + k + i) * 0.5);
+    }
+  }
+  else if (type === 'pillars') { for (let k = 0; k < 2; k++) { const px0 = x + 8 + k * 32; cx.fillRect(px0, B - 70, 10, 70); cx.fillRect(px0 - 3, B - 74, 16, 5); cx.fillRect(px0 - 3, B - 5, 16, 5); } }
+}
+function sceneMid(cx, type, x, i, c, f) {
+  const r = sceneHash(i, f * 17 + 3), r2 = sceneHash(i, f * 17 + 4), G = SCENE.ground, t = scene.t;
+  const disc = (x0, y0, rr) => { cx.beginPath(); cx.arc(x0, y0, rr, 0, Math.PI * 2); cx.fill(); };
+  const tri = (x1, y1, x2, y2, x3, y3) => { cx.beginPath(); cx.moveTo(x1, y1); cx.lineTo(x2, y2); cx.lineTo(x3, y3); cx.closePath(); cx.fill(); };
+  const lit = sceneShade(c, 0.3), dark = sceneShade(c, -0.3);
+  if (type === 'flowers') {
+    for (let k = 0; k < 5; k++) {
+      const fx0 = x + 4 + k * 11 + Math.round(sceneHash(i * 5 + k, f) * 6), h = 4 + sceneHash(i * 5 + k, f + 1) * 6;
+      cx.fillStyle = '#3f8a4a'; cx.fillRect(fx0, G - h, 1, h);
+      cx.fillStyle = k % 3 === 0 ? c : k % 3 === 1 ? '#ffffff' : '#ff8ab8'; cx.fillRect(fx0 - 1, G - h - 2, 3, 2); cx.fillRect(fx0, G - h - 3, 1, 4);
+    }
+  } else if (type === 'crystals') {
+    if (r < 0.3) return;
+    const h = 10 + r2 * 18, bx = x + 10 + r * 20;
+    cx.globalAlpha = 0.25 + Math.sin(t * 2 + i) * 0.1; cx.fillStyle = c; disc(bx + 6, G - h / 2, h * 0.7); cx.globalAlpha = 1;
+    cx.fillStyle = c; tri(bx, G, bx + 5, G - h, bx + 10, G); cx.fillStyle = lit; tri(bx + 5, G, bx + 5, G - h, bx + 10, G);
+    cx.fillStyle = dark; tri(bx + 9, G, bx + 13, G - h * 0.55, bx + 17, G);
+  } else if (type === 'trees' || type === 'pines') {
+    if (r < 0.25) return;
+    const tx = x + 14 + r2 * 20, h = 22 + r * 18;
+    cx.fillStyle = '#4a3424'; cx.fillRect(tx - 2, G - h * 0.45, 4, h * 0.45);
+    if (type === 'trees') {
+      cx.fillStyle = c; disc(tx, G - h * 0.65, h * 0.32); disc(tx - 6, G - h * 0.5, h * 0.24); disc(tx + 6, G - h * 0.5, h * 0.24);
+      cx.fillStyle = lit; disc(tx - 3, G - h * 0.75, h * 0.12);
+      if (f === 51) { cx.fillStyle = '#ffd86a'; for (let k = 0; k < 5; k++) cx.fillRect(tx - 8 + sceneHash(i * 5 + k, 9) * 16, G - h * 0.8 + sceneHash(i * 5 + k, 8) * 12, 1, 1); } // 계수나무 꽃
+    } else {
+      for (let k = 0; k < 3; k++) { cx.fillStyle = k === 1 ? lit : c; tri(tx - 10 + k * 2, G - h * (0.35 + k * 0.2), tx, G - h * (0.7 + k * 0.2), tx + 10 - k * 2, G - h * (0.35 + k * 0.2)); }
+    }
+  } else if (type === 'deadtrees') {
+    if (r < 0.4) return;
+    const tx = x + 20 + r2 * 16, h = 26 + r * 12;
+    cx.strokeStyle = c; cx.lineWidth = 2;
+    cx.beginPath(); cx.moveTo(tx, G); cx.lineTo(tx, G - h); cx.moveTo(tx, G - h * 0.6); cx.lineTo(tx - 8, G - h * 0.85); cx.moveTo(tx, G - h * 0.75); cx.lineTo(tx + 9, G - h); cx.stroke();
+  } else if (type === 'huts') {
+    if (r < 0.35) return;
+    const hx = x + 8 + r2 * 14, w2 = 24, h = 16;
+    cx.fillStyle = c; cx.fillRect(hx, G - h, w2, h);
+    cx.fillStyle = dark; tri(hx - 3, G - h, hx + w2 / 2, G - h - 11, hx + w2 + 3, G - h);
+    cx.fillStyle = '#2a1e18'; cx.fillRect(hx + 4, G - 9, 5, 9);
+    cx.fillStyle = `rgba(255,210,120,${0.7 + Math.sin(t * 3 + i) * 0.2})`; cx.fillRect(hx + 14, G - 12, 5, 4);
+  } else if (type === 'tents') {
+    if (r < 0.3) return;
+    const hx = x + 6 + r2 * 18;
+    cx.fillStyle = c; tri(hx, G, hx + 14, G - 20, hx + 28, G); cx.fillStyle = dark; tri(hx + 10, G, hx + 14, G - 10, hx + 18, G);
+    if (r > 0.65) { cx.fillStyle = '#3a2a1a'; cx.fillRect(hx + 34, G - 28, 1, 28); cx.fillStyle = '#c03a2a'; cx.fillRect(hx + 35, G - 28 + Math.round(Math.sin(t * 4 + i)), 7, 4); }
+  } else if (type === 'pillars') {
+    if (r < 0.35) return;
+    const px0 = x + 14 + r2 * 20, h = 26 + r * 22, broken = r2 > 0.6;
+    cx.fillStyle = c; cx.fillRect(px0, G - h, 8, h);
+    cx.fillStyle = lit; cx.fillRect(px0 + 1, G - h, 2, h);
+    cx.fillStyle = dark; cx.fillRect(px0 - 2, G - 3, 12, 3);
+    cx.fillStyle = c;
+    if (!broken) cx.fillRect(px0 - 2, G - h - 3, 12, 3); else cx.fillRect(px0, G - h - 4, 3, 4); // 부러진 기둥은 한쪽만 삐죽
+  } else if (type === 'webs') {
+    if (r < 0.4) return;
+    const wx = x + 10 + r2 * 30, wy = 10 + r * 20;
+    cx.strokeStyle = c; cx.globalAlpha = 0.45; cx.lineWidth = 0.6;
+    cx.beginPath(); cx.moveTo(wx, 0); cx.lineTo(wx, wy);
+    for (let k = 0; k < 6; k++) { const a = k * Math.PI / 3; cx.moveTo(wx, wy); cx.lineTo(wx + Math.cos(a) * 10, wy + Math.sin(a) * 10); }
+    cx.stroke(); cx.beginPath(); cx.arc(wx, wy, 5, 0, Math.PI * 2); cx.arc(wx, wy, 9, 0, Math.PI * 2); cx.stroke();
+    cx.globalAlpha = 1;
+  } else if (type === 'reeds') {
+    for (let k = 0; k < 6; k++) {
+      const rx = x + k * 9 + Math.round(sceneHash(i * 6 + k, f) * 5), h = 10 + sceneHash(i * 6 + k, f + 2) * 16, sway = Math.round(Math.sin(t * 1.5 + rx * 0.1));
+      cx.fillStyle = c; cx.fillRect(rx, G - h, 1, h); cx.fillRect(rx + sway, G - h - 2, 1, 3);
+      if (k % 2) { cx.fillStyle = dark; cx.fillRect(rx + sway - 1, G - h - 6, 2, 5); }
+    }
+  } else if (type === 'graves') {
+    if (r < 0.3) return;
+    const gx = x + 10 + r2 * 30;
+    cx.fillStyle = c;
+    if (r > 0.65) { cx.fillRect(gx + 3, G - 16, 2, 16); cx.fillRect(gx, G - 12, 8, 2); }
+    else { cx.fillRect(gx, G - 10, 9, 10); disc(gx + 4.5, G - 10, 4.5); cx.fillStyle = dark; cx.fillRect(gx + 2, G - 9, 5, 1); }
+  } else if (type === 'lamps') {
+    if (r < 0.45) return;
+    const lx = x + 20 + r2 * 16, glow = 0.35 + Math.sin(t * 3 + i * 1.7) * 0.12;
+    cx.fillStyle = '#2a2430'; cx.fillRect(lx, G - 28, 2, 28);
+    cx.globalAlpha = glow; cx.fillStyle = c; disc(lx + 1, G - 30, 8); cx.globalAlpha = 1;
+    cx.fillStyle = c; cx.fillRect(lx - 1, G - 33, 4, 5);
+  } else if (type === 'rocks') {
+    if (r < 0.35) return;
+    const rx = x + 10 + r2 * 26, rw = 8 + r * 10;
+    cx.fillStyle = c; cx.beginPath(); cx.ellipse(rx, G, rw, rw * 0.7, 0, Math.PI, 0); cx.fill();
+    cx.fillStyle = lit; cx.fillRect(rx - rw * 0.4, G - rw * 0.5, rw * 0.3, 2);
+  } else if (type === 'fence') {
+    cx.fillStyle = c;
+    for (let k = 0; k < 56; k += 14) cx.fillRect(x + k, G - 12, 3, 12);
+    cx.fillRect(x, G - 10, 56, 2); cx.fillRect(x, G - 5, 56, 2);
+    if (f === 21 && r > 0.6) { cx.fillStyle = '#8a6a3a'; cx.fillRect(x + 28, G - 26, 2, 26); cx.fillRect(x + 22, G - 20, 14, 2); cx.fillStyle = '#d8b060'; disc(x + 29, G - 26, 4); } // 허수아비
+  } else if (type === 'pier') {
+    if (r < 0.3) return;
+    const px0 = x + 10 + r2 * 26;
+    cx.fillStyle = c; cx.fillRect(px0, G - 14, 4, 18); cx.fillRect(px0 + 14, G - 10, 4, 14);
+    cx.fillStyle = lit; cx.fillRect(px0 - 2, G - 14, 22, 2);
+  } else if (type === 'bars') {
+    if (r < 0.4) return;
+    const bx = x + 6;
+    cx.fillStyle = dark; cx.fillRect(bx - 2, G - 46, 34, 4);
+    cx.fillStyle = c; for (let k = 0; k < 30; k += 6) cx.fillRect(bx + k, G - 44, 2, 44);
+  } else if (type === 'pipes') {
+    cx.fillStyle = c; cx.fillRect(x, G - 34, 56, 5); cx.fillStyle = lit; cx.fillRect(x, G - 34, 56, 1);
+    if (r > 0.4) { const vx = x + 20 + r2 * 20; cx.fillStyle = c; cx.fillRect(vx, G - 34, 5, 34); cx.fillStyle = dark; cx.fillRect(vx - 1, G - 20, 7, 3); cx.strokeStyle = lit; cx.lineWidth = 1; cx.beginPath(); cx.arc(vx + 2.5, G - 42, 4, 0, Math.PI * 2); cx.stroke(); }
+  } else if (type === 'gears') {
+    if (r < 0.35) return;
+    const gx = x + 20 + r2 * 20, gy = G - 14 - r * 16, R = 7 + r * 5, a0 = t * (i % 2 ? 1 : -1);
+    cx.fillStyle = c;
+    for (let k = 0; k < 8; k++) { const a = a0 + k * Math.PI / 4; cx.fillRect(gx + Math.cos(a) * R - 1.5, gy + Math.sin(a) * R - 1.5, 3, 3); }
+    disc(gx, gy, R); cx.fillStyle = dark; disc(gx, gy, R * 0.35);
+  } else if (type === 'stairs') {
+    const s0 = Math.floor(sceneHash(i, f) * 3);
+    cx.fillStyle = c; for (let k = 0; k < 5; k++) cx.fillRect(x + k * 11, G - (k + s0) * 6 - 6, 11, (k + s0) * 6 + 6);
+    cx.fillStyle = lit; for (let k = 0; k < 5; k++) cx.fillRect(x + k * 11, G - (k + s0) * 6 - 6, 11, 1);
+  } else if (type === 'mirrors') {
+    if (r < 0.35) return;
+    const mx = x + 14 + r2 * 20;
+    cx.fillStyle = '#c8a050'; cx.fillRect(mx - 2, G - 36, 18, 36);
+    cx.fillStyle = sceneShade(c, -0.15); cx.fillRect(mx, G - 34, 14, 32);
+    const sh = ((t * 20 + i * 13) % 40) - 10;
+    cx.fillStyle = 'rgba(255,255,255,0.55)'; if (sh > 0 && sh < 28) cx.fillRect(mx + 2, G - 32 + sh, 10, 2);
+  } else if (type === 'yarn') {
+    if (r < 0.3) return;
+    const yx = x + 14 + r2 * 24, yr = 5 + r * 4, cols = [c, '#80b0e0', '#f0d070', '#a0d890'];
+    cx.fillStyle = cols[i & 3]; disc(yx, G - yr, yr);
+    cx.strokeStyle = sceneShade(cols[i & 3], -0.3); cx.lineWidth = 0.7;
+    cx.beginPath(); cx.arc(yx, G - yr, yr * 0.6, 0.3, 2.6); cx.stroke();
+    cx.beginPath(); cx.moveTo(yx + yr, G - 1); cx.quadraticCurveTo(yx + yr + 8, G - 6, yx + yr + 14, G - 1); cx.stroke();
+  } else if (type === 'cloudpuffs') {
+    if (r < 0.4) return;
+    const cx0 = x + 16 + r2 * 20;
+    cx.fillStyle = c; cx.globalAlpha = 0.9; disc(cx0, G - 6, 8); disc(cx0 + 9, G - 9, 9); disc(cx0 + 18, G - 5, 7); cx.globalAlpha = 1;
+  }
+}
+function sceneDrawGround(cx, th) {
+  const [type, top, body] = th.gnd, G = SCENE.ground, W = SCENE.w, H = SCENE.h, t = scene.t, off = scene.scroll;
+  cx.fillStyle = body; cx.fillRect(0, G, W, H - G);
+  cx.fillStyle = top; cx.fillRect(0, G, W, 3);
+  const tw = 16, first = Math.floor(off / tw) - 1;
+  for (let i = first; i <= first + W / tw + 2; i++) {
+    const x = Math.round(i * tw - off), r = sceneHash(i, 99 + S.floor), r2 = sceneHash(i, 199 + S.floor);
+    if (type === 'grass') { cx.fillStyle = sceneShade(top, 0.25); cx.fillRect(x + r * 12, G - 1, 1, 2); cx.fillRect(x + r2 * 12, G - 2, 1, 3); cx.fillStyle = sceneShade(body, 0.12); cx.fillRect(x + r * 14, G + 8 + r2 * 18, 2, 1); }
+    else if (type === 'stone' || type === 'tile') {
+      cx.fillStyle = sceneShade(body, -0.25); cx.fillRect(x, G + 3, 1, 12); cx.fillRect(x + 8, G + 15, 1, 12); cx.fillRect(x, G + 15, tw, 1);
+      if (type === 'tile') { cx.fillStyle = sceneShade(top, 0.2); if (i % 2) cx.fillRect(x, G, tw, 2); }
+    }
+    else if (type === 'dirt' || type === 'sand') { cx.fillStyle = sceneShade(body, type === 'sand' ? 0.2 : 0.15); cx.fillRect(x + r * 14, G + 6 + r2 * 20, 2, 1); cx.fillRect(x + r2 * 14, G + 14 + r * 12, 1, 1); }
+    else if (type === 'metal') { cx.fillStyle = sceneShade(body, -0.3); cx.fillRect(x, G + 3, 1, H - G); cx.fillStyle = sceneShade(top, 0.25); cx.fillRect(x + 3, G + 6, 1, 1); cx.fillRect(x + 12, G + 6, 1, 1); }
+    else if (type === 'wood') { cx.fillStyle = sceneShade(body, -0.25); cx.fillRect(x, G + 3, 1, H - G); cx.fillStyle = sceneShade(top, 0.2); cx.fillRect(x + 6, G + 10 + r * 10, 4, 1); }
+    else if (type === 'cloud') { cx.fillStyle = top; cx.beginPath(); cx.arc(x + 8, G + 1, 6 + r * 3, Math.PI, 0); cx.fill(); }
+    else if (type === 'snow') { cx.fillStyle = top; cx.beginPath(); cx.arc(x + 8, G + 2, 5 + r * 3, Math.PI, 0); cx.fill(); if (r2 > 0.7) { cx.fillStyle = '#ffffff'; cx.fillRect(x + r * 14, G + 6, 1, 1); } }
+    else if (type === 'lava') { cx.fillStyle = `rgba(255,220,120,${0.35 + Math.sin(t * 3 + i) * 0.25})`; cx.fillRect(x + r * 10, G + 6 + r2 * 14, 5, 2); cx.fillStyle = '#2a0806'; cx.fillRect(x + r2 * 12, G + 2, 4, 2); }
+  }
+  if (type === 'water') {
+    for (let k = 0; k < 6; k++) {
+      const y = G + 5 + k * 5, sh = (t * (10 + k * 4) + k * 37 - off * 0.6) % 40;
+      cx.fillStyle = sceneShade(top, 0.25 - k * 0.04);
+      for (let x = -40 + ((sh % 40) + 40) % 40; x < W; x += 40) cx.fillRect(Math.round(x), y, 10 - k, 1);
+    }
+  }
+  if (type === 'lava') { cx.fillStyle = `rgba(255,140,40,${0.25 + Math.sin(t * 2) * 0.1})`; cx.fillRect(0, G - 4, W, 4); }
+}
+function sceneDrawFog(cx, th, front) {
+  const W = SCENE.w, G = SCENE.ground, t = scene.t;
+  cx.fillStyle = front ? 'rgba(220,220,235,0.10)' : 'rgba(220,220,235,0.16)';
+  for (let k = 0; k < 6; k++) {
+    const x = ((k * 70 - t * (front ? 9 : 5) - scene.scroll * (front ? 0.9 : 0.3)) % (W + 140) + W + 140) % (W + 140) - 70;
+    cx.beginPath(); cx.ellipse(x, G - (front ? 2 : 14) - (k % 3) * 4, 50, 8, 0, 0, Math.PI * 2); cx.fill();
+  }
+}
+function sceneMonSize(m) { return m.boss ? 58 : m.unique ? 38 : 30; }
+// 몬스터 발이 닿는 y(공중형은 떠 있다)
+function sceneMonY(m) { return SCENE.ground + 3 - (SCENE_FLYERS.has(m.emoji) ? 16 + Math.sin(scene.t * 2.4 + m.bob) * 3 : 0); }
+function sceneEmojiSprite(emoji, size, white) {
+  const key = emoji + '|' + size + (white ? '|w' : '');
+  let c = scene.emojiCache.get(key);
+  if (c) return c;
+  if (scene.emojiCache.size > 160) scene.emojiCache.clear();
+  const res = 2, dim = Math.ceil(size * res * 1.3);
+  c = document.createElement('canvas'); c.width = c.height = dim;
+  const g = c.getContext('2d');
+  g.font = `${size * res}px "Apple Color Emoji","Segoe UI Emoji","Noto Color Emoji",sans-serif`;
+  g.textAlign = 'center'; g.textBaseline = 'middle';
+  g.fillText(emoji, dim / 2, dim / 2);
+  if (white) { g.globalCompositeOperation = 'source-atop'; g.fillStyle = '#ffffff'; g.fillRect(0, 0, dim, dim); }
+  c.logical = dim / res;
+  scene.emojiCache.set(key, c);
+  return c;
+}
+function sceneDrawMonsters(cx) {
+  const t = scene.t;
+  for (const m of scene.mons) {
+    const sz = sceneMonSize(m), fly = SCENE_FLYERS.has(m.emoji), baseY = sceneMonY(m);
+    const spr = sceneEmojiSprite(m.emoji, sz), L = spr.logical;
+    let alpha = 1, dy = 0, rot = 0, dx = 0;
+    if (m.dying) {
+      const d = m.dying;
+      if (m.leave) alpha = Math.max(0, 1 - d / 0.25);
+      else { alpha = Math.max(0, 1 - d / 0.45); dy = -d * 60 + d * d * 260; rot = d * 5; dx = d * 30; }
+    } else if (m.hit > 0) dx = 2;
+    const walkBob = !m.dying && m.x > sceneTargetX(m) + 1 ? Math.abs(Math.sin(t * 14)) * -2 : Math.sin(t * 3 + m.bob) * 0.8;
+    // 그림자
+    if (!m.dying) { cx.fillStyle = 'rgba(0,0,0,0.28)'; cx.beginPath(); cx.ellipse(m.x, SCENE.ground + 3, sz * (fly ? 0.25 : 0.38), 2.5, 0, 0, Math.PI * 2); cx.fill(); }
+    // 보스·유니크 오라
+    if (!m.dying && (m.boss || m.unique)) {
+      const ar = sz * (0.62 + Math.sin(t * 4) * 0.05), ay = baseY - sz * 0.5;
+      const g = cx.createRadialGradient(m.x, ay, 0, m.x, ay, ar);
+      g.addColorStop(0, m.boss ? 'rgba(255,60,110,0.45)' : 'rgba(255,213,74,0.4)'); g.addColorStop(1, 'rgba(0,0,0,0)');
+      cx.fillStyle = g; cx.fillRect(m.x - ar, ay - ar, ar * 2, ar * 2);
+    }
+    cx.save();
+    cx.globalAlpha = alpha;
+    cx.translate(Math.round(m.x + dx), Math.round(baseY - sz * 0.5 + dy + walkBob));
+    if (rot) cx.rotate(rot);
+    cx.drawImage(spr, -L / 2, -L / 2, L, L);
+    if (m.hit > 0) { cx.globalAlpha = 0.65; cx.drawImage(sceneEmojiSprite(m.emoji, sz, true), -L / 2, -L / 2, L, L); }
+    cx.restore();
+  }
+}
+function sceneHeroSprite(frame) {
+  if (!scene.heroCache) {
+    scene.heroCache = SCENE_HERO_SPR.map(rows => {
+      const c = document.createElement('canvas'); c.width = c.height = 16;
+      const g = c.getContext('2d');
+      rows.forEach((row, y) => { for (let x = 0; x < 16; x++) { const p = SCENE_HERO_PAL[row[x]]; if (p) { g.fillStyle = p; g.fillRect(x, y, 1, 1); } } });
+      return c;
+    });
+  }
+  return scene.heroCache[frame];
+}
+// 주인공 그리는 위치(2배 크기 도트) — 걷기·숨쉬기·공격 앞으로 쏠림 반영
+function sceneHeroOrigin() {
+  const lean = scene.swing > 0 ? 2 : 0;
+  const breathe = scene.walking ? 0 : (Math.sin(scene.t * 2.2) > 0.6 ? 1 : 0);
+  return { x: SCENE.heroX - 16 + lean, y: SCENE.ground - 32 + 2 + breathe };
+}
+function sceneHandPos() { const o = sceneHeroOrigin(); return { x: o.x + 23, y: o.y + 21 }; }
+function sceneGradeColor(w) {
+  if (!w) return '#c9d1d9';
+  if (isGenesisWeapon(w)) return '#6cf0c2';
+  const g = GRADES[w.grade];
+  return g && g.color && g.color[0] === '#' ? g.color : '#c9d1d9';
+}
+function sceneDrawHero(cx) {
+  const o = sceneHeroOrigin(), w = getEquipped(), type = sceneWeaponType(), col = sceneGradeColor(w);
+  const frame = scene.walking && Math.floor(scene.t * 7) % 2 ? 1 : 0;
+  cx.fillStyle = 'rgba(0,0,0,0.3)'; cx.beginPath(); cx.ellipse(SCENE.heroX, SCENE.ground + 3, 11, 2.5, 0, 0, Math.PI * 2); cx.fill();
+  // 강화 +15부터 무기 기운이 주인공 둘레에 감돈다
+  const enh = w ? (w.enhance || 0) : 0;
+  if (enh >= 15) {
+    const a = Math.min(0.45, 0.12 + (enh - 15) * 0.02) + Math.sin(scene.t * 3) * 0.05, hx = SCENE.heroX, hy = SCENE.ground - 16;
+    const g = cx.createRadialGradient(hx, hy, 2, hx, hy, 26);
+    g.addColorStop(0, col + '00'); g.addColorStop(0.6, sceneHexA(col, a)); g.addColorStop(1, col + '00');
+    cx.fillStyle = g; cx.fillRect(hx - 26, hy - 26, 52, 52);
+  }
+  cx.drawImage(sceneHeroSprite(frame), o.x, o.y, 32, 32);
+  sceneDrawWeapon(cx, type, col, enh);
+  if (!S.auto && !bossFight.active) { // 자동 사냥을 멈추면 꾸벅꾸벅
+    cx.fillStyle = '#e8e8f0'; cx.font = "bold 8px 'Malgun Gothic','Apple SD Gothic Neo',sans-serif";
+    const zt = scene.t % 2;
+    cx.globalAlpha = 1 - zt / 2; cx.fillText('z', o.x + 26 + zt * 4, o.y + 4 - zt * 6); cx.globalAlpha = 1;
+  }
+}
+function sceneHexA(hex, a) { const n = parseInt(hex.slice(1), 16); return `rgba(${n >> 16},${(n >> 8) & 255},${n & 255},${Math.max(0, a).toFixed(3)})`; }
+function sceneDrawWeapon(cx, type, col, enh) {
+  const h = sceneHandPos(), p = scene.swing > 0 ? 1 - scene.swing / scene.swingDur : 1; // p: 휘두르기 진행 0→1
+  const ease = 1 - Math.pow(1 - p, 3);
+  const wood = '#7a5230', metal = col;
+  cx.save();
+  cx.translate(h.x, h.y);
+  if (enh >= 20) { cx.shadowColor = col; cx.shadowBlur = 3 * scene.px; }
+  const R = (x, y, w2, h2, c) => { cx.fillStyle = c; cx.fillRect(x, y, w2, h2); };
+  if (type === '활') {
+    const pull = scene.swing > 0 ? Math.sin(p * Math.PI) * 3 : 0;
+    cx.strokeStyle = metal; cx.lineWidth = 1.6; cx.beginPath(); cx.arc(-2, 0, 9, -1.25, 1.25); cx.stroke();
+    cx.strokeStyle = '#e8e8e8'; cx.lineWidth = 0.6; cx.beginPath(); cx.moveTo(-2 + Math.cos(-1.25) * 9, Math.sin(-1.25) * 9); cx.lineTo(-2 - pull, 0); cx.lineTo(-2 + Math.cos(1.25) * 9, Math.sin(1.25) * 9); cx.stroke();
+  } else if (type === '지팡이' || type === '고유') {
+    const lift = scene.swing > 0 ? Math.sin(p * Math.PI) : 0;
+    cx.rotate(-0.25 - lift * 0.5);
+    if (type === '지팡이') { R(-1, -16, 2, 21, wood); cx.fillStyle = metal; cx.beginPath(); cx.arc(0, -18, 3, 0, Math.PI * 2); cx.fill(); }
+    else { // 태초 유물: 손 위에 떠서 도는 고리
+      cx.rotate(0.25 + lift * 0.5);
+      const a = scene.t * 3, oy = -8 + Math.sin(scene.t * 2) * 1.5;
+      cx.fillStyle = metal; cx.beginPath(); cx.arc(2, oy, 3, 0, Math.PI * 2); cx.fill();
+      cx.strokeStyle = sceneHexA(metal, 0.8); cx.lineWidth = 0.8; cx.beginPath(); cx.ellipse(2, oy, 7, 2.5, a * 0.2, 0, Math.PI * 2); cx.stroke();
+    }
+  } else if (type === '창') {
+    const thrust = scene.swing > 0 ? Math.sin(p * Math.PI) * 8 : 0;
+    cx.rotate(1.35); cx.translate(0, -thrust);
+    R(-0.75, -20, 1.5, 26, wood); cx.fillStyle = metal; cx.beginPath(); cx.moveTo(-2.5, -20); cx.lineTo(0, -27); cx.lineTo(2.5, -20); cx.closePath(); cx.fill();
+  } else if (type === '맨손') {
+    const jab = scene.swing > 0 ? Math.sin(p * Math.PI) * 6 : 0;
+    R(jab - 1, -2, 4, 4, '#f2c79b'); R(jab - 1, -2, 4, 1, '#1a1626');
+    if (jab > 3) { cx.globalAlpha = 0.6; R(jab + 3, -3, 3, 6, '#ffe7a0'); cx.globalAlpha = 1; }
+  } else {
+    // 근접 무기: 등 뒤에서 앞으로 크게 휘두른다(쉴 때는 앞으로 비스듬히)
+    const ang = scene.swing > 0 ? -1.5 + ease * 3.2 : 0.55;
+    cx.rotate(ang);
+    if (type === '단검') { R(-1, 0, 2, 3, wood); R(-2, -1, 4, 1, '#d8c070'); R(-1, -8, 2, 7, metal); }
+    else if (type === '검') { R(-1, 0, 2, 4, wood); R(-3, -1, 6, 1.5, '#d8c070'); R(-1, -14, 2, 13, metal); R(-1, -14, 1, 13, '#ffffff55'); }
+    else if (type === '쌍검') { R(-1, 0, 2, 3, wood); R(-1, -11, 2, 10, metal); cx.rotate(-0.5); R(1, -10, 1.6, 9, sceneShade(metal, -0.15)); }
+    else if (type === '도끼') { R(-1, -14, 2, 17, wood); cx.fillStyle = metal; cx.beginPath(); cx.moveTo(1, -14); cx.lineTo(7, -16); cx.lineTo(7, -7); cx.lineTo(1, -9); cx.closePath(); cx.fill(); }
+    else if (type === '둔기') { R(-1, -12, 2, 15, wood); R(-4, -18, 8, 6, metal); R(-4, -18, 8, 1, '#ffffff55'); }
+    else { R(-1, -12, 2, 13, metal); }
+  }
+  cx.restore();
+  // 휘두를 때 궤적
+  if (scene.swing > 0 && !SCENE_RANGED.has(type) && type !== '창' && type !== '맨손') {
+    cx.strokeStyle = sceneHexA(col, 0.5 * (1 - p)); cx.lineWidth = 2;
+    cx.beginPath(); cx.arc(h.x, h.y, 13, -1.5 - Math.PI / 2, -1.5 + ease * 3.2 - Math.PI / 2); cx.stroke();
+  }
+}
+function sceneDrawShots(cx) {
+  const col = sceneGradeColor(getEquipped());
+  for (const s of scene.shots) {
+    const k = Math.min(1, s.t / s.dur), x = s.x0 + (s.x1 - s.x0) * k, y = s.y0 + (s.y1 - s.y0) * k;
+    if (s.kind === '활') { cx.fillStyle = '#e8d8b0'; cx.fillRect(x - 7, y, 7, 1); cx.fillStyle = s.crit ? '#ffb02e' : '#ffffff'; cx.fillRect(x, y - 1, 2, 3); }
+    else {
+      const c = s.kind === '고유' ? '#6cf0c2' : col;
+      cx.fillStyle = sceneHexA(c, 0.35); cx.beginPath(); cx.arc(x - 5, y, 3, 0, Math.PI * 2); cx.fill();
+      cx.fillStyle = s.crit ? '#ffe07a' : c; cx.beginPath(); cx.arc(x, y, s.crit ? 4 : 3, 0, Math.PI * 2); cx.fill();
+    }
+  }
+  for (const s of scene.slashes) {
+    const a = s.life / 0.14;
+    cx.strokeStyle = s.crit ? `rgba(255,190,60,${a})` : `rgba(255,255,255,${a * 0.9})`; cx.lineWidth = s.crit ? 3 : 2;
+    cx.beginPath(); cx.arc(s.x - s.r * 0.6, s.y, s.r, s.a - 0.9, s.a + 0.9); cx.stroke();
+  }
+}
+function sceneDrawParts(cx) {
+  for (const p of scene.parts) { cx.globalAlpha = Math.max(0, p.life / p.max); cx.fillStyle = p.c; cx.fillRect(Math.round(p.x), Math.round(p.y), p.s, p.s); }
+  cx.globalAlpha = 1;
+}
+function sceneDrawWeather(cx, th) {
+  const fx = th.fx, t = scene.t;
+  for (const p of scene.weather) {
+    const life = p.life / p.max, fadeIn = Math.min(1, (p.max - p.life) * 3);
+    if (fx === 'petals') { cx.fillStyle = p.seed > 5 ? '#ffd0e0' : '#ffffff'; cx.globalAlpha = 0.85; cx.fillRect(Math.round(p.x), Math.round(p.y), 2, 1); }
+    else if (fx === 'leaves') { cx.fillStyle = p.seed > 5 ? '#d8902a' : '#8ac04a'; cx.globalAlpha = 0.9; cx.fillRect(Math.round(p.x), Math.round(p.y), 2, 2); }
+    else if (fx === 'ash') { cx.fillStyle = '#9a9a90'; cx.globalAlpha = 0.6; cx.fillRect(Math.round(p.x), Math.round(p.y), 1, 1); }
+    else if (fx === 'snow') { cx.fillStyle = '#ffffff'; cx.globalAlpha = 0.85; cx.fillRect(Math.round(p.x), Math.round(p.y), p.seed > 6 ? 2 : 1, p.seed > 6 ? 2 : 1); }
+    else if (fx === 'rain') { cx.strokeStyle = 'rgba(180,200,230,0.45)'; cx.lineWidth = 0.7; cx.beginPath(); cx.moveTo(p.x, p.y); cx.lineTo(p.x - 1.5, p.y + 6); cx.stroke(); }
+    else if (fx === 'embers') { cx.fillStyle = p.seed > 5 ? '#ffb04a' : '#ff6a2a'; cx.globalAlpha = Math.min(1, life * 1.5); cx.fillRect(Math.round(p.x), Math.round(p.y), 1, 1); }
+    else if (fx === 'bubbles') { cx.strokeStyle = 'rgba(200,240,255,0.6)'; cx.lineWidth = 0.6; cx.beginPath(); cx.arc(p.x, p.y, 1 + (p.seed % 2), 0, Math.PI * 2); cx.stroke(); }
+    else if (fx === 'steam') { const rr = 3 + (1 - life) * 9; cx.fillStyle = `rgba(230,230,230,${0.18 * life})`; cx.beginPath(); cx.arc(p.x, p.y, rr, 0, Math.PI * 2); cx.fill(); }
+    else if (fx === 'fireflies') { cx.globalAlpha = fadeIn * Math.min(1, life * 2) * (0.5 + 0.5 * Math.sin(t * 5 + p.seed)); cx.fillStyle = '#e8ff8a'; cx.fillRect(Math.round(p.x), Math.round(p.y), 1, 1); cx.globalAlpha *= 0.3; cx.fillRect(Math.round(p.x) - 1, Math.round(p.y) - 1, 3, 3); }
+    else if (fx === 'sparkle') { const a = fadeIn * Math.min(1, life * 2) * Math.abs(Math.sin(t * 3 + p.seed)); cx.globalAlpha = a; cx.fillStyle = '#ffffff'; cx.fillRect(Math.round(p.x), Math.round(p.y) - 1, 1, 3); cx.fillRect(Math.round(p.x) - 1, Math.round(p.y), 3, 1); }
+    else if (fx === 'dust') { cx.globalAlpha = fadeIn * Math.min(1, life) * 0.5; cx.fillStyle = '#f0e8d8'; cx.fillRect(Math.round(p.x), Math.round(p.y), 1, 1); }
+    cx.globalAlpha = 1;
+  }
+}
+function sceneDrawNums(cx) {
+  cx.textAlign = 'center'; cx.textBaseline = 'middle'; cx.lineJoin = 'round';
+  for (const n of scene.nums) {
+    const age = 0.8 - n.life, pop = n.kind === 'crit' && age < 0.12 ? 1.4 - age / 0.12 * 0.4 : 1;
+    const sz = (n.kind === 'crit' ? 13 : n.kind === 'miss' ? 9 : 10) * pop;
+    cx.font = `bold ${sz.toFixed(1)}px 'Malgun Gothic','Apple SD Gothic Neo',sans-serif`;
+    cx.globalAlpha = Math.min(1, n.life * 3);
+    cx.strokeStyle = '#140c1c'; cx.lineWidth = 2.5; cx.strokeText(n.text, n.x, n.y);
+    cx.fillStyle = n.kind === 'crit' ? '#ffb02e' : n.kind === 'miss' ? '#a8a8b8' : '#ffffff'; cx.fillText(n.text, n.x, n.y);
+  }
+  cx.globalAlpha = 1; cx.textAlign = 'start'; cx.textBaseline = 'alphabetic';
 }
 
 // 강화 연출 (+15부터, +20/+25에서 더 극적으로). outcome: 'success' | 'fail' | 'destroy' | 'protect'
@@ -9254,6 +10104,7 @@ function spawnMonster() {
   }
   mon.hp = BN.max(0, BN.min(mon.hp, mon.maxHp));
   renderHP();
+  sceneOnSpawn();
 }
 
 function dropRoll() {
@@ -11354,6 +12205,7 @@ function genesisSubTick(dt) {
 // 그 즉시 tick()을 종료해야 한다(보스전은 별도 흐름이라 남은 틱을 이어갈 수 없음).
 function handleKill(chainDepth) {
   chainDepth = chainDepth || 0;
+  sceneOnKill();
   const flashId = bossFight.isRaid ? 'raidMonEmoji' : bossFight.isPunch ? 'punchMonEmoji' : bossFight.isLibrary ? 'libraryMonEmoji' : bossFight.isWeeklyRaid ? 'worldRaidMonEmoji' : 'monemoji';
   const flashEl = $(flashId);
   if (flashEl) { flashEl.classList.add('flash'); setTimeout(() => flashEl.classList.remove('flash'), 400); }
@@ -11662,7 +12514,9 @@ function tick(dt) {
   if (!bdStunned()) mon.atkTimer += dt * weaponSpeed(w) * bdSpeedMult() * ancientSubSpeedMult() * genesisSubSpeedMult() * gloveAncientSpeedMult() * gloveGenesisSpeedMult();
   while (mon.atkTimer >= 1) {
     mon.atkTimer -= 1;
+    const sceneHp0 = mon.hp, sceneSeq0 = scene.killSeq;
     attack(w);
+    sceneOnAttack(sceneHp0, sceneSeq0); // 횡스크롤 장면: 피해 숫자·공격 연출
     attacked = true;
     if (BN.lte(mon.hp, 0)) {
       if (handleKill() === 'boss') return; // 보스전 종료 — 남은 공격 타이머는 다음 틱의 일반 사냥에서 사용됨
@@ -11814,6 +12668,7 @@ function attack(w) {
     floatText('🔮 운명 역전!');
   }
   ancientSubOnHit(w, didCrit, dmg, preCritDmg); // 고대 보조무기(군령·수압·재심·별자리)
+  scene.crit = didCrit; // 횡스크롤 장면: 이번 공격의 숫자 색
   gloveAncientOnHit(dmg); // 고대 장갑(하품·계단·거울 손님·출혈·밀물·얼룩)
   gloveGenesisOnHit(); // 태초 장갑(잠의 뿔·꿈속의 나)
   genesisSubOnHit(didCrit, dmg); // 태초 보조무기(카인의 표식·복수)
@@ -19787,6 +20642,7 @@ function init() {
     save();
   };
   updateAutoBtn();
+  sceneInit(); // 🎞️ 횡스크롤 사냥 화면
   // 보스 도전
   $('bossBtn').onclick = startBossFight;
   // 보스 포기

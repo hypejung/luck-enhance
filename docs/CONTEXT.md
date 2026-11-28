@@ -18,7 +18,7 @@
   | `design-notes/*.md` | 시스템별 설계 메모(상태·표·측정 결과) |
   | `.claude/skills/` | 설계 절차 스킬 3개(아래 6절) |
   | `tools/test/` | 브라우저 테스트·측정 스크립트(아래 4절) |
-  | `pixel/index.html` | 2D 픽셀 버전 프로토타입(별도, 보류 중) |
+  | `pixel/index.html` | 2D 픽셀 버전 프로토타입(별도, 보류 중 — 본 게임에는 횡스크롤 사냥 화면으로 들어감) |
   | `assets/` | 태초 유물·레이드 보스 그림 |
 - 자매 프로젝트: **메이플스토리 월드 포팅** — `hypejung/luck-enhance-msw`(별도 저장소, 별도 세션에서 진행).
 
@@ -112,6 +112,7 @@ git fetch origin main && git checkout main && git merge --ff-only origin/main &&
 | 주간 레이드 「세계수의 단말마」 | 전 유저 합산 협동 레이드. 기여도 TOP3에게 보상 ×4/×3/×2와 칭호, TOP3 세팅 보기 |
 | 펀치기계 | 120초 딜 측정(연습용). 밸런스 측정에도 쓴다 |
 | 기타 | 랜덤박스, 도박장(배율 베팅·하이로우·슬롯·주사위), 대장간·분해, 프리셋(컨텐츠별 지정), 명예의 정수 상점, 이스터에그(`EASTER_EGGS.md`) |
+| 🎞️ 횡스크롤 사냥 화면 | 사냥 탭 몬스터 칸을 캔버스 장면으로 그림(그리기 전용). 훅 `sceneOnSpawn`/`sceneOnKill`/`sceneOnAttack`, 사냥터 배경 `SCENE_THEMES`(새 사냥터 추가 시 한 줄). 끄기 `S.sideScene`. `design-notes/side-scroll.md` |
 | 지속 효과 표시줄 | 몇 초 지속되는 효과는 floatText 대신 전투 화면 왼쪽 위에 남은 시간과 함께 표시(`renderBuffBar`). 새 지속 효과는 `BUFF_FX`/`BUFF_GGL`/`BUFF_AGL`에 추가 |
 | 능력치 출처 팝업 | 능력치 탭에서 칸을 누르면 출처별 수치(`statSourceInfo`) |
 
